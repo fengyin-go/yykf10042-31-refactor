@@ -1,6 +1,17 @@
-"""模块服务基类：共享查询、登记、动作和统计骨架，业务差异留在各模块文件。"""
+"""模块服务基类：共享查询、登记、动作和统计骨架，业务差异留在各模块文件。
+
+共用动作规则（巡检报告与维修记录等不再各写一遍）：
+  1. 查找记录：查无此记录按原文案失败；
+  2. 解析动作：动作不在 ACTION_RULES 内按原文案失败；
+  3. 前置校验与领域副作用：留给 _before_status_write 钩子；
+  4. 写入终态：统一写 status/pending，abnormal 由钩子或原规则决定。
+
+同一动作重送时只回查首办结果（store.action_ledger），不重复执行副作用；
+首办失败（返回 None 或抛错）不入台账，仍按当前数据重新校验。
+"""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from app.store import store
@@ -64,29 +75,85 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    # ---- 共用动作规则 -------------------------------------------------
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        action = (action or "").strip()
         with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+            # 同一动作重送：只回查首办结果，确认/撤回的生效事实各自独立可查。
+            first = store.first_action(self.MODULE, entry_id, action)
+            if first is not None:
+                return first["entry"], first["message"]
+            return self._run_action(entry_id, action, context or {})
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def _run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        # 1. 查找记录
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        # 2. 解析动作
         target = self.ACTION_RULES.get(action)
         if target is None:
             return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
-        hold = self.ACTION_HOLD
-        if hold and action == hold['action']:
-            field = hold['match_field']
-            if not entry.get(field):
-                return None, f"缺少{field}，无法核验"
-            if any(row.get(field) == entry[field] and row['status'] == hold['source_status']
-                   for row in store.rows(hold['source'])):
-                return None, hold['message']
+        # 3. 前置校验/领域副作用（含 ACTION_HOLD 通用拦截与各模块钩子）
+        error = self._before_status_write(entry, action, target, context or {})
+        if error is not None:
+            return None, error
+        # 4. 写入终态
         entry["status"] = target
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
-        entry["abnormal"] = action in self.NEGATIVE_ACTIONS
-        return entry, f"{self.ENTITY}已{action}"
+        if "abnormal" not in entry:
+            entry["abnormal"] = action in self.NEGATIVE_ACTIONS
+        # 5. 终态后的跨模块联动（如维修撤回联动领用单），失败则整笔动作失败
+        self._after_status_write(entry, action, target, context or {})
+        message = f"{self.ENTITY}已{action}"
+        store.record_action(
+            self.MODULE, entry_id, action, message, entry,
+            datetime.now(timezone.utc).isoformat(),
+        )
+        return entry, message
+
+    def _before_status_write(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        target: str,
+        context: dict[str, Any],
+    ) -> str | None:
+        """通用 ACTION_HOLD 拦截；领域模块覆盖时先 super() 再做本域校验。
+
+        返回 None 表示通过；返回字符串表示失败原因（动作不入台账，可重送重试）。
+        """
+        hold = self.ACTION_HOLD
+        if hold and action == hold["action"]:
+            field = hold["match_field"]
+            if not entry.get(field):
+                return f"缺少{field}，无法核验"
+            if any(row.get(field) == entry[field] and row["status"] == hold["source_status"]
+                   for row in store.rows(hold["source"])):
+                return hold["message"]
+        return None
+
+    def _after_status_write(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        target: str,
+        context: dict[str, Any],
+    ) -> None:
+        """终态写入后的跨模块联动；默认无动作。"""
+
+    def receipts(self, entry_id: int) -> list[dict[str, Any]]:
+        return store.action_receipts(self.MODULE, entry_id)
 
     def domain_snapshot(self) -> dict[str, Any]:
         """返回本模块的状态统计与业务对象，供其他模块读取。"""

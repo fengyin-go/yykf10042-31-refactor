@@ -1,4 +1,7 @@
-"""故障上报领域服务：确认故障后检查关联巡检报告，触发部件消耗警告。"""
+"""故障上报领域服务：确认故障后检查关联巡检报告，触发部件消耗警告。
+
+动作骨架走基类共用规则，本模块只保留低库存警告与异常标记。
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -34,18 +37,19 @@ class FaultService(BaseModuleService):
                     warnings.append(s.get("备件名称", "未知"))
         return warnings
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry = store.find(self.MODULE, entry_id)
-        if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
-        target = self.ACTION_RULES.get(action)
-        if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+    def _before_status_write(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        target: str,
+        context: dict[str, Any],
+    ) -> str | None:
+        error = super()._before_status_write(entry, action, target, context)
+        if error is not None:
+            return error
         if target == "已确认":
             low = self.low_spare_warning()
             if low:
                 entry["附注"] = f"{entry.get('附注','')} [部件不足: {','.join(low)}]"
             entry["abnormal"] = True
-        entry["status"] = target
-        entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
-        return entry, f"{self.ENTITY}已{action}"
+        return None

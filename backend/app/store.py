@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from app.seed import SEED_ROWS
 
@@ -26,6 +27,13 @@ class Store:
                     for name, rows in SEED_ROWS.items()
                 ],
             )
+            # 动作首办台账：同一 (模块, 记录, 动作) 只落一份首办结果，重送只回查。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS action_ledger ("
+                "module TEXT NOT NULL, entry_id INTEGER NOT NULL, action TEXT NOT NULL, "
+                "message TEXT NOT NULL, entry TEXT NOT NULL, handled_at TEXT NOT NULL, "
+                "PRIMARY KEY (module, entry_id, action))"
+            )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -35,13 +43,17 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            # 事务内缓存：根模块随上下文写入；经 editable_rows 登记的其他模块在退出时一并落盘。
+            state = {"db": db, "root": module, "cache": {module: records}, "touched": {module}}
+            token = self.active.set(state)
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                for name in state["touched"]:
+                    db.execute(
+                        "INSERT INTO modules(name, records) VALUES(?,?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (name, json.dumps(state["cache"][name], ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -56,15 +68,92 @@ class Store:
         return sorted(SEED_ROWS)
 
     def rows(self, module):
-        active = self.active.get()
-        if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+        state = self.active.get()
+        if state:
+            db = state["db"]
+            cache = state["cache"]
+            if module in cache:
+                return cache[module]
+            loaded = self.read(db, module)
+            cache[module] = loaded
+            return loaded
         with closing(self.connect()) as db:
             return self.read(db, module)
 
+    def editable_rows(self, module):
+        """在当前事务里登记一个跨模块写：缓存记录并在退出时随根模块一起落盘。"""
+        state = self.active.get()
+        if state is None:
+            raise RuntimeError("editable_rows 只能在 store.edit 事务内调用")
+        cache = state["cache"]
+        if module not in cache:
+            cache[module] = self.read(state["db"], module)
+        state["touched"].add(module)
+        return cache[module]
+
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
+
+    # ---- 动作首办台账（与业务写在同一事务、同一连接里提交）----
+    def first_action(self, module: str, entry_id: int, action: str) -> dict[str, Any] | None:
+        state = self.active.get()
+        db = state["db"] if state else None
+        if db is None:
+            with closing(self.connect()) as conn:
+                row = conn.execute(
+                    "SELECT message, entry, handled_at FROM action_ledger "
+                    "WHERE module=? AND entry_id=? AND action=?",
+                    (module, entry_id, action),
+                ).fetchone()
+        else:
+            row = db.execute(
+                "SELECT message, entry, handled_at FROM action_ledger "
+                "WHERE module=? AND entry_id=? AND action=?",
+                (module, entry_id, action),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "message": row[0],
+            "entry": json.loads(row[1]),
+            "handled_at": row[2],
+        }
+
+    def record_action(
+        self,
+        module: str,
+        entry_id: int,
+        action: str,
+        message: str,
+        entry: dict[str, Any],
+        handled_at: str,
+    ) -> None:
+        state = self.active.get()
+        if state is None:
+            raise RuntimeError("record_action 只能在 store.edit 事务内调用")
+        state["db"].execute(
+            "INSERT OR IGNORE INTO action_ledger VALUES (?,?,?,?,?,?)",
+            (module, entry_id, action, message,
+             json.dumps(entry, ensure_ascii=False), handled_at),
+        )
+
+    def action_receipts(self, module: str, entry_id: int) -> list[dict[str, Any]]:
+        """一条记录的全部已生效事实：确认与撤回各自可查。"""
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT action, message, entry, handled_at FROM action_ledger "
+                "WHERE module=? AND entry_id=? ORDER BY handled_at",
+                (module, entry_id),
+            ).fetchall()
+        return [
+            {
+                "action": action,
+                "message": message,
+                "entry": json.loads(entry),
+                "handled_at": handled_at,
+            }
+            for action, message, entry, handled_at in rows
+        ]
 
     def overview(self):
         with closing(self.connect()) as db:

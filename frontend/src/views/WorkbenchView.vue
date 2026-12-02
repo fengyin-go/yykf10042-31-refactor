@@ -86,6 +86,22 @@
       </form>
     </div>
 
+    <div v-if="contextPrompt.open" class="modal-backdrop" data-testid="context-modal">
+      <form class="modal" @submit.prevent="submitContextAction">
+        <h3>{{ contextPrompt.action }} · 凭据办理</h3>
+        <label v-for="field in contextPrompt.fields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="contextValues[field]" :data-testid="`context-${field}`" required />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="contextPrompt.open = false">取消</button>
+          <button class="btn primary" data-testid="submit-context" type="submit" :disabled="creating">
+            {{ creating ? '提交中…' : '确认办理' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
@@ -115,12 +131,26 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const contextPrompt = ref<{ open: boolean; action: string; fields: string[]; row: EntryRow | null }>({
+  open: false, action: '', fields: [], row: null,
+})
+const contextValues = ref<Record<string, string>>({})
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
+  {
+    label: meta.metrics[1],
+    value: rows.value.filter((row) => row.status === (meta.statuses[1] ?? '')).length,
+  },
   {
     label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
+    value: rows.value.filter((row) => {
+      // 工器具领用的第三项指标是“未交回”：仍占用、未完成交回的单据。
+      if (meta.key === 'toollending') {
+        return !['已交回', '已取消', '草稿'].includes(String(row.status))
+      }
+      const done = meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1]
+      return row.status === done
+    }).length,
   },
 ])
 const statusSummary = computed(() =>
@@ -167,12 +197,35 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  const contextFields = meta.actionContextFields?.[action]
+  if (contextFields && contextFields.length) {
+    contextPrompt.value = { open: true, action, fields: contextFields, row }
+    contextValues.value = Object.fromEntries(contextFields.map((field) => [field, '']))
+    return
+  }
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
+async function submitContextAction() {
+  const target = contextPrompt.value.row
+  if (!target) return
+  creating.value = true
+  errorMessage.value = ''
+  try {
+    const result = await applyAction(meta.key, Number(target.id), contextPrompt.value.action, { ...contextValues.value })
+    if (!result.ok) throw new Error(result.message)
+    contextPrompt.value.open = false
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    creating.value = false
   }
 }
 

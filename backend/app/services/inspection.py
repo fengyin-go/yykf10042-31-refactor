@@ -1,4 +1,8 @@
-"""巡检报告领域服务：确认后异常项数>0自动触发故障上报检查，关联巡检路线和航标。"""
+"""巡检报告领域服务：确认后异常项数>0自动标记异常，关联巡检路线和航标。
+
+查找记录、解析动作、写终态与首办回查统一走基类共用规则；
+本模块只保留本域校验（异常项数解析，无效时按原方式抛错）与航标关联计算。
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -32,17 +36,19 @@ class InspectionService(BaseModuleService):
         return sum(1 for b in beacon_rows
                    if b.get("所属航道") in waterway_names and b.get("status") == "已确认")
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry = store.find(self.MODULE, entry_id)
-        if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
-        target = self.ACTION_RULES.get(action)
-        if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+    def _before_status_write(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        target: str,
+        context: dict[str, Any],
+    ) -> str | None:
+        error = super()._before_status_write(entry, action, target, context)
+        if error is not None:
+            return error
         if target == "已确认":
+            # 原样保留：异常项数无效时 int(...) 直接抛 ValueError，路由层仍是原 500 失败。
             count = self.linked_beacon_count(str(entry.get("巡检路线", "")))
             entry["异常项数"] = int(entry.get("异常项数", 0))
             entry["abnormal"] = entry["异常项数"] > 0
-        entry["status"] = target
-        entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
-        return entry, f"{self.ENTITY}已{action}"
+        return None

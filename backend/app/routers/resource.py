@@ -10,13 +10,14 @@ from fastapi.responses import StreamingResponse
 
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
+from app.services.base import BaseModuleService
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
 
-def require_service(module: str):
+def require_service(module: str) -> BaseModuleService:
     service = service_for(module)
-    if service is None:
+    if not isinstance(service, BaseModuleService):
         raise HTTPException(status_code=404, detail=f"未知业务模块：{module}")
     return service
 
@@ -94,5 +95,14 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    entry, message = service.run_action(entry_id, payload.action.strip(), payload.values)
     return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+@router.get("/{module}/{entry_id}/receipts")
+def action_receipts(module: str, entry_id: int) -> dict[str, Any]:
+    """确认与撤回的实际生效事实各自可查：返回该记录每个动作的首办回执。"""
+    service = require_service(module)
+    if service.get_entry(entry_id) is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
+    return {"module": module, "entry_id": entry_id, "receipts": service.receipts(entry_id)}

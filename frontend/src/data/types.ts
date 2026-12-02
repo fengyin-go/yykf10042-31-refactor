@@ -18,6 +18,8 @@ export type ModuleMeta = {
   actions: string[]
   actionTargets: Record<string, string>
   hold?: { action: string; source: string; match_field: string; source_status: string; message: string } | null
+  /** 动作需要随附的凭据字段（如柜台凭据、交回凭据）；未声明的动作维持原无上下文输入。 */
+  actionContextFields?: Record<string, string[]>
   metrics: string[]
 }
 

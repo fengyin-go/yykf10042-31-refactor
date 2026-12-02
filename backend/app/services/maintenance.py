@@ -1,4 +1,9 @@
-"""维修记录领域服务：确认维修消耗备件后更新备件现有数量，关联故障上报。"""
+"""维修记录领域服务：确认维修消耗备件后更新备件现有数量，关联故障上报与工器具领用。
+
+查找记录、解析动作、写终态与首办回查统一走基类共用规则；
+本模块只保留备件消耗与撤回时的领用资格联动。
+维修记录消费原样的确认办理回执（动作首办台账）受理领用资格。
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -28,19 +33,51 @@ class MaintenanceService(BaseModuleService):
                     return True
         return False
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry = store.find(self.MODULE, entry_id)
-        if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
-        target = self.ACTION_RULES.get(action)
-        if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+    def _before_status_write(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        target: str,
+        context: dict[str, Any],
+    ) -> str | None:
+        error = super()._before_status_write(entry, action, target, context)
+        if error is not None:
+            return error
         if target == "已确认":
             part = str(entry.get("更换部件", ""))
             if part:
                 consumed = self.consume_spare(part)
                 if not consumed:
                     entry["abnormal"] = True
-        entry["status"] = target
-        entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
-        return entry, f"{self.ENTITY}已{action}"
+        return None
+
+    def _after_status_write(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        target: str,
+        context: dict[str, Any],
+    ) -> None:
+        # 撤回未领（柜台尚未实际交出）的维修：关掉领用资格；已实领的转待交回。
+        if target != "已撤回":
+            return
+        maintenance_id = entry["id"]
+        lending_rows = store.editable_rows("toollending")
+        slip_rows = store.editable_rows("counterslip")
+        for order in lending_rows:
+            if order.get("关联维修") != maintenance_id:
+                continue
+            if order.get("柜台实领") is True:
+                if order.get("status") != "已交回":
+                    order["status"] = "待交回"
+                    order["pending"] = True
+                # 已实际交出的柜台凭据保留，领班须按原单办理交回，不能注销。
+            else:
+                order["status"] = "已取消"
+                order["pending"] = False
+                order["abnormal"] = True
+                for slip in slip_rows:
+                    if slip.get("关联领用单") == order["id"] and slip.get("status") != "已作废":
+                        slip["status"] = "已作废"
+                        slip["pending"] = False
+                        slip["abnormal"] = True

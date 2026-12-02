@@ -29,3 +29,15 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 新增模块（工器具领用）的凭据上下文；既有动作不传该字段，输入输出不变。
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class CounterSignPayload(BaseModel):
+    柜台凭据: str
+    工器具套号: str
+    班组: str
+    领班: str | None = None
+    放行凭据: str | None = None
+    关联维修: int | None = None
+    状态备注: str | None = None
